@@ -11,6 +11,37 @@ helpers = runpy.run_path(str(RUNNER))
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_compare_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, staged = Path(tmp) / "input", Path(tmp) / "output"
+            for size in (0, 4095, 4096, 4097, 4096 + 128 * 1024):
+                data = b"x" * size
+                source.write_bytes(data)
+                staged.write_bytes(data)
+                self.assertTrue(helpers["identical"](source, staged))
+                staged.write_bytes(data + b"x")
+                self.assertFalse(helpers["identical"](source, staged))
+                self.assertFalse(helpers["identical"](staged, source))
+
+    def test_stage_rename_and_type_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, staged = root / "source", root / "cached"
+            tree = source / "src"
+            tree.mkdir(parents=True)
+            (tree / "lib.rs").write_bytes(b"version one")
+            (tree / "nested").mkdir()
+            (tree / "nested/item").touch()
+            helpers["stage"](source, staged, ["src"])
+            (tree / "lib.rs").rename(tree / "Lib.rs")
+            (tree / "nested/item").unlink()
+            (tree / "nested").rmdir()
+            (tree / "nested").write_bytes(b"flat")
+            helpers["stage"](source, staged, ["src"])
+            self.assertEqual(set(os.listdir(staged / "src")), {"Lib.rs", "nested"})
+            self.assertEqual((staged / "src/Lib.rs").read_bytes(), b"version one")
+            self.assertEqual((staged / "src/nested").read_bytes(), b"flat")
+
     def test_delta_stage(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source"

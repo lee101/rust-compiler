@@ -13,12 +13,12 @@ from pathlib import Path
 
 
 def identical(source, dest):
-    if not dest.is_file() or source.stat().st_size != dest.stat().st_size:
-        return False
-    with source.open("rb") as a, dest.open("rb") as b:
-        while chunk := a.read(128 * 1024):
+    with open(source, "rb", buffering=0) as a, open(dest, "rb", buffering=0) as b:
+        size = 4096
+        while chunk := a.read(size):
             if chunk != b.read(len(chunk)):
                 return False
+            size = 128 * 1024
         return not b.read(1)
 
 
@@ -39,20 +39,33 @@ def stage(root, dest, inputs):
             if target.is_file():
                 target.unlink()
             target.mkdir(exist_ok=True)
+            # Remove old spellings first: lib.rs and Lib.rs may alias on APFS.
+            cached = {e.name: e for e in os.scandir(target)}
             if selected is None:
-                selected = dict.fromkeys(os.listdir(source))
-            for name in set(os.listdir(target)) - selected.keys():
+                selected = {e.name: e for e in os.scandir(source)}
+            for name in cached.keys() - selected.keys():
                 stale = target / name
                 if stale.is_symlink() or not stale.is_dir():
                     stale.unlink()
                 else:
                     shutil.rmtree(stale)
-            for name, children in selected.items():
-                sync(source / name, target / name, children)
+            for name, child in selected.items():
+                if isinstance(child, os.DirEntry):
+                    old = cached.get(name)
+                    if child.is_file(follow_symlinks=False):
+                        if old is None:
+                            shutil.copyfile(child, target / name)
+                            continue
+                        if old.is_file(follow_symlinks=False):
+                            if not identical(child, old):
+                                shutil.copyfile(child, old)
+                            continue
+                    child = None
+                sync(source / name, target / name, child)
         elif source.is_file() and selected is None:
             if target.is_dir():
                 shutil.rmtree(target)
-            if not identical(source, target):
+            if not target.is_file() or not identical(source, target):
                 shutil.copyfile(source, target)
         else:
             sys.exit(f"missing or unsupported input: {source}")

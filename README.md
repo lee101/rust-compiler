@@ -108,6 +108,18 @@ speedups over six pairs of warm builds:
 
 The synthetic fixture measures file staging, not parsing 1,000 Rust modules.
 
+The next staging change reuses directory-entry file types and compares
+small files without allocating a buffered reader per file. Against
+`f8155c7` on an M4, the 1,000-file fixture gave these median paired ratios:
+
+| Scope | No change | One edit |
+| --- | ---: | ---: |
+| Stage only, without the embedded asset (12 pairs) | 1.98x | 1.86x |
+| Complete warm build, including the asset (6 pairs) | 1.21x | 1.04x |
+
+These are separate comparisons, not cumulative speedups. The machine was
+busy, so small differences in complete builds may be noise.
+
 An earlier Apple M4 run of the original runner on [rust2blood](https://github.com/lee101/rust2blood)
 with a different CLI help string in each fresh worktree:
 
@@ -133,6 +145,8 @@ python3 test_snapshot.py
 
 # Alternate warm builds with the original runner (requires Git history).
 python3 refresh-bench.py b1920d3
+python3 refresh-bench.py f8155c7
+python3 refresh-bench.py --stage f8155c7
 
 # Optional: use a sibling checkout and prefetch its locked dependencies.
 git clone --depth 1 https://github.com/lee101/rust2blood.git ../rust2blood
