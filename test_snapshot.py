@@ -1,4 +1,5 @@
 import os
+import runpy
 import subprocess as sp
 import tempfile
 import unittest
@@ -6,9 +7,50 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 RUNNER = Path(__file__).resolve().with_name("fast-snapshot")
+helpers = runpy.run_path(str(RUNNER))
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_delta_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            dest = Path(tmp) / "stage"
+            (source / "src").mkdir(parents=True)
+            path = source / "src/file"
+            path.write_bytes(b"a" * 131073)
+            extra = source / "extra/input"
+            extra.parent.mkdir()
+            extra.write_bytes(b"other")
+            helpers["stage"](source, dest, ["src", "extra/input"])
+            cached = dest / "src/file"
+            stamp = cached.stat().st_mtime_ns
+            helpers["stage"](source, dest, ["src"])
+            self.assertEqual(cached.stat().st_mtime_ns, stamp)
+            self.assertFalse((dest / "extra").exists())
+            path.write_bytes(b"a" * 131072 + b"b")
+            os.utime(path, ns=(stamp, stamp))
+            helpers["stage"](source, dest, ["src"])
+            self.assertEqual(cached.read_bytes(), path.read_bytes())
+            path.unlink()
+            path.mkdir()
+            helpers["stage"](source, dest, ["src"])
+            self.assertTrue(cached.is_dir())
+            path.rmdir()
+            path.symlink_to(extra)
+            with self.assertRaises(SystemExit):
+                helpers["stage"](source, dest, ["src"])
+
+    def test_executable_is_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original, copy = Path(tmp) / "cache", Path(tmp) / "out"
+            original.write_bytes(b"original")
+            original.chmod(0o755)
+            helpers["publish"](original, copy)
+            self.assertTrue(os.access(copy, os.X_OK))
+            self.assertFalse(original.samefile(copy))
+            copy.write_bytes(b"modified")
+            self.assertEqual(original.read_bytes(), b"original")
+
     def test_worktrees(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = Path(tmp) / "a", Path(tmp) / "b"

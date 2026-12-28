@@ -12,8 +12,72 @@ import tomllib
 from pathlib import Path
 
 
-def git(arg):
-    return Path(sp.check_output(["git", "rev-parse", arg], text=True).strip()).resolve()
+def identical(source, dest):
+    if not dest.is_file() or source.stat().st_size != dest.stat().st_size:
+        return False
+    with source.open("rb") as a, dest.open("rb") as b:
+        while chunk := a.read(128 * 1024):
+            if chunk != b.read(len(chunk)):
+                return False
+        return not b.read(1)
+
+
+def stage(root, dest, inputs):
+    # None selects a whole subtree. Explicit paths avoid copying sibling build outputs.
+    selection = {}
+    for item in inputs:
+        node = selection
+        *parents, leaf = Path(item).parts
+        for part in parents:
+            node = node.setdefault(part, {})
+        node[leaf] = None
+
+    def sync(source, target, selected):
+        if source.is_symlink() or target.is_symlink():
+            sys.exit(f"symlink not supported: {source}")
+        if source.is_dir():
+            if target.is_file():
+                target.unlink()
+            target.mkdir(exist_ok=True)
+            if selected is None:
+                selected = dict.fromkeys(os.listdir(source))
+            for name in set(os.listdir(target)) - selected.keys():
+                stale = target / name
+                if stale.is_symlink() or not stale.is_dir():
+                    stale.unlink()
+                else:
+                    shutil.rmtree(stale)
+            for name, children in selected.items():
+                sync(source / name, target / name, children)
+        elif source.is_file() and selected is None:
+            if target.is_dir():
+                shutil.rmtree(target)
+            if not identical(source, target):
+                shutil.copyfile(source, target)
+        else:
+            sys.exit(f"missing or unsupported input: {source}")
+
+    sync(root, dest, selection)
+
+
+def publish(source, dest):
+    # Never hard-link a writable worktree executable to the shared cache.
+    if sys.platform == "darwin":
+        import ctypes
+
+        clone = ctypes.CDLL(None).clonefile
+        clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        if clone(os.fsencode(source), os.fsencode(dest), 0) == 0:
+            return
+    elif hasattr(fcntl, "FICLONE"):
+        try:
+            with source.open("rb") as src, dest.open("xb") as out:
+                fcntl.ioctl(out, fcntl.FICLONE, src.fileno())
+            shutil.copymode(source, dest)
+            return
+        except OSError:
+            dest.unlink(missing_ok=True)
+    shutil.copy2(source, dest)
 
 
 def main():
@@ -24,7 +88,17 @@ def main():
         ["check", "--frozen"],
     ):
         sys.exit("usage: fast-snapshot build|check [--frozen]")
-    root = git("--show-toplevel")
+    paths = sp.check_output(
+        [
+            "git",
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+        text=True,
+    )
+    root, common = map(Path, paths.splitlines())
     if root != Path.cwd():
         sys.exit("run from the repository root")
     manifest = tomllib.loads(Path("Cargo.toml").read_text())
@@ -46,38 +120,17 @@ def main():
     inputs = ["Cargo.toml", "Cargo.lock", "src"]
     if name == "rust2blood":
         inputs.append("runtime/rustls/probe/package.blood")
+        if Path("runtime/openssl/provider.c").exists():
+            inputs.append("runtime/openssl/provider.c")
     if name == "rust-to-mojo":
         inputs.append("mojo_rt")
-    slot = git("--git-common-dir") / "fast-snapshot-v1"
+    slot = common / "fast-snapshot-v1"
     slot.mkdir(mode=0o700, exist_ok=True)
     with (slot / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         src = slot / "package"
 
-        def stage(path, dest):
-            old = src / Path(path).relative_to(root)
-            if old.is_file() and Path(path).read_bytes() == old.read_bytes():
-                os.link(old, dest)
-            else:
-                shutil.copyfile(path, dest)
-
-        # The path stays stable; replacing the tree removes deleted modules.
-        with tempfile.TemporaryDirectory(dir=slot) as tmp:
-            for item in inputs:
-                path = root / item
-                dest = Path(tmp) / item
-                if path.is_symlink() or any(p.is_symlink() for p in path.parents):
-                    sys.exit(f"symlink not supported: {path}")
-                if path.is_dir():
-                    if any(p.is_symlink() for p in path.rglob("*")):
-                        sys.exit(f"symlinks not supported in {path}")
-                    shutil.copytree(path, dest, copy_function=stage)
-                else:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    stage(path, dest)
-            if src.exists():
-                shutil.rmtree(src)
-            os.rename(tmp, src)
+        stage(root, src, inputs)
         env = dict(
             os.environ,
             CARGO_TARGET_DIR=str(slot / "target"),
@@ -109,7 +162,7 @@ def main():
             dest.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=dest) as tmp:
                 output = Path(tmp) / name
-                shutil.copy2(slot / "target/debug" / name, output)
+                publish(slot / "target/debug" / name, output)
                 os.replace(output, dest / name)
 
 

@@ -48,12 +48,10 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     seed = root / "seed"
     sp.run(["git", "init", "-q", seed], check=True)
-    for name in (
-        "src",
-        runtime,
-        "Cargo.lock",
-        "Cargo.toml",
-    ):
+    inputs = ["src", runtime, "Cargo.lock", "Cargo.toml"]
+    if project == "rust2blood" and (source / "runtime/openssl/provider.c").exists():
+        inputs.append("runtime/openssl/provider.c")
+    for name in inputs:
         path = source / name
         if path.is_dir():
             shutil.copytree(path, seed / name)

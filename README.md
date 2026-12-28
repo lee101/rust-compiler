@@ -1,4 +1,16 @@
-# fast-snapshot
+# rust-compiler
+
+Tools for measuring Rust compiler performance and reducing rebuild time
+across Git worktrees. This is not a fork or distribution of rustc.
+
+| Tool | Purpose |
+| --- | --- |
+| [fast-snapshot](fast-snapshot) | Reuse incremental compiler state across edits in small binary crates. |
+| [fast-dev](fast-dev) | Share dependency builds while separating workspace artifacts. |
+| [profile-suites.py](profile-suites.py) | Measure compiler phases for selected Rust crates. |
+| [phase-report](phase-report) | Convert rustc self-profiles to per-event timings. |
+
+## fast-snapshot
 
 Reuse Rust incremental builds across Git worktrees. Each worktree gets its
 own executable, but Cargo sees one stable source path and one build cache.
@@ -11,8 +23,8 @@ Requires macOS or Linux, Git, Python 3.11+, rustup and a nightly toolchain
 with the Cranelift backend. Tested on Apple silicon.
 
 ```sh
-git clone https://github.com/lee101/fast-snapshot.git
-export PATH="$PWD/fast-snapshot:$PATH"
+git clone https://github.com/lee101/rust-compiler.git
+export PATH="$PWD/rust-compiler:$PATH"
 rustup toolchain install nightly --profile minimal
 rustup component add rustc-codegen-cranelift-preview --toolchain nightly
 
@@ -29,11 +41,12 @@ last successful executable in place. Check the exit status before running it.
 ## How it works
 
 1. Take an exclusive lock in the repository's common Git directory.
-2. Stage the package at a fixed path. Compare bytes, not timestamps. Reuse
-   identical staged files by hard link, copy changes and drop deleted files.
+2. Stage the package at a fixed path. Compare bytes in bounded chunks, not
+   timestamps. Leave unchanged files in place and remove deleted inputs.
 3. Run frozen nightly Cargo with Cranelift and debug symbols disabled.
-4. For builds, atomically publish a copy of the executable in the requesting
-   worktree. Release the lock so the next worktree can reuse compiler state.
+4. For builds, atomically publish an independent executable in the requesting
+   worktree. Prefer copy-on-write on macOS or Linux with FICLONE; fall back
+   to a regular copy. Release the lock so the next worktree can reuse state.
 
 Concurrent requests queue. Don't edit files during staging. The last source
 snapshot and build cache stay in `fast-snapshot-v1` under
@@ -52,9 +65,50 @@ dependencies, symlinks, local Cargo configuration, code that depends on its
 checkout path, testing and release builds. Not all unsupported cases are
 detected. Compiler diagnostics may refer to the staged copy; edit the original.
 
+## Alternative: fast-dev
+
+From a trusted checkout, use `fast-dev check`, `fast-dev build` or
+`fast-dev test` for nightly Cranelift with checksum freshness. This runs
+in the worktree instead of staging a snapshot. It uses one shared
+`fast-dev-v2` build directory under Git's common directory and a unique
+`fast-dev-env` wrapper path per worktree. Outputs go to `target/fast-dev`.
+Use one workspace per repository; external path dependencies are not
+isolated. Both runners disable sccache and debug symbols for their commands.
+For one-off builds, `FAST_ONESHOT=1 fast-dev build` disables incremental
+compilation and uses 16 codegen units.
+
+## Compiler profiling
+
+Run from this checkout with nightly Rust. The first command fetches the
+dependencies for a single workload before profiling. Subsequent runs can
+omit `--fetch` to stay offline. To enable per-event reports:
+
+```sh
+./profile-suites.py --fetch trait
+cargo build --locked --manifest-path phase-report/Cargo.toml
+SAMPLE_DIR=samples ./profile-suites.py --extended --fetch > phases.jsonl
+```
+
+Select `trait`, `macro`, `large`, `codegen` or a crate name. The default
+set has four workloads; `--extended` adds six. Each JSON line describes
+one target rustc invocation, not total Cargo time. TSV columns are event,
+self-time in nanoseconds and invocation count. Parallel times can overlap.
+These are local probes, not official competition results.
+
 ## Measurements
 
-One Apple M4 run on [rust2blood](https://github.com/lee101/rust2blood)
+On an Apple M4, the updated snapshot runner versus the original
+[`b1920d3`](https://github.com/lee101/rust-compiler/commit/b1920d3) measured the following median paired
+speedups over six pairs of warm builds:
+
+| Input | No change | Edited help text or constant |
+| --- | ---: | ---: |
+| 1,000 staged files and 8 MiB embedded asset | 1.88x | 1.47x |
+| rust2blood at 4781267 | 1.08x | 1.03x |
+
+The synthetic fixture measures file staging, not parsing 1,000 Rust modules.
+
+An earlier Apple M4 run of the original runner on [rust2blood](https://github.com/lee101/rust2blood)
 with a different CLI help string in each fresh worktree:
 
 | Worktree | Stable Cargo, isolated target | Warm fast-snapshot |
@@ -76,6 +130,9 @@ the same harness measured 0.73x median speedup (a slowdown).
 ```sh
 # From this checkout; the test uses a temporary dependency-free project.
 python3 test_snapshot.py
+
+# Alternate warm builds with the original runner (requires Git history).
+python3 refresh-bench.py b1920d3
 
 # Optional: use a sibling checkout and prefetch its locked dependencies.
 git clone --depth 1 https://github.com/lee101/rust2blood.git ../rust2blood

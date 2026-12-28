@@ -1,2 +1,7 @@
 __pycache__/
 .ruff_cache/
+target/
+/samples/
+*.mm_profdata
+*.jsonl
+.DS_Store

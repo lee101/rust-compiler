@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    check|build|test) command=$1; shift ;;
+    *) echo 'usage: fast-dev check|build|test [cargo options]' >&2; exit 2 ;;
+esac
+for arg in "$@"; do
+    case "$arg" in
+        -r|--release|--profile*|--target-dir*|--manifest-path*)
+            echo 'Run from the project, dev profile only.' >&2; exit 2 ;;
+        --) break ;;
+    esac
+done
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+root=$(git rev-parse --show-toplevel)
+# Cargo hashes the workspace wrapper path into local artifacts. Isolate
+# worktrees even when source timestamps and lengths match.
+wrapper="$(git rev-parse --absolute-git-dir)/fast-dev-env"
+if [ ! -L "$wrapper" ]; then
+    ln -s /usr/bin/env "$wrapper"
+fi
+[ "$(readlink "$wrapper")" = /usr/bin/env ] || exit 1
+export RUSTC_WORKSPACE_WRAPPER="$wrapper"
+export CARGO_BUILD_BUILD_DIR="$common/fast-dev-v2"
+export CARGO_TARGET_DIR="$root/target/fast-dev"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+if [ "${FAST_ONESHOT:-0}" = 1 ]; then
+    export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_CODEGEN_UNITS=16
+fi
+export RUSTC_WRAPPER=''
+exec cargo +nightly -Zchecksum-freshness -Zcodegen-backend \
+    --config 'profile.dev.codegen-backend="cranelift"' \
+    --config 'profile.test.codegen-backend="cranelift"' "$command" "$@"
